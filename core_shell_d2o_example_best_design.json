@@ -1,0 +1,29 @@
+{
+  "model": "core_shell_sphere",
+  "params": {
+    "scale": 1.0,
+    "radius": 45.0,
+    "thickness": 20.0,
+    "sld_core": 3.5,
+    "sld_shell": 6.681,
+    "sld_solvent": 6.681,
+    "background": 0.0
+  },
+  "param_names": [
+    "radius",
+    "thickness",
+    "sld_core"
+  ],
+  "target_names": [
+    "radius",
+    "thickness"
+  ],
+  "metric": "determinant",
+  "total_time": 900.0,
+  "allocation_steps": 6,
+  "best_score": 36.88754768791761,
+  "best_seconds": {
+    "low_q": 450.0,
+    "high_q": 450.0
+  }
+}
