@@ -1,0 +1,4 @@
+numpy>=1.24
+sasmodels>=1.0
+sasdata>=0.9
+matplotlib>=3.8
