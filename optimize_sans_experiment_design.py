@@ -1,49 +1,58 @@
 #!/usr/bin/env python3
 """Optimize a SANS experiment design using a HOGBEN-like Fisher workflow.
 
-This script extends the existing SANS simulator with a multi-parameter Fisher
-matrix, discrete time-allocation search across candidate instrument
-configurations, and synthetic data generation for the best design.
+This script extends the SANS simulation framework with multi-parameter Fisher
+matrix calculation, discrete beamtime allocation search across candidate
+configurations and optional solvent contrast variations, and realistic synthetic
+data generation.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 import numpy as np
 
-from simulate_nonmagnetic_sans_sasview import (
+from sans_experiment_design.core.config import (
+    ContrastConfig,
     InstrumentConfig,
+    MeasurementConfig,
     TimeSegment,
-    build_q_grid,
-    evaluate_model,
-    simulate_counts,
 )
+from sans_experiment_design.fisher.derivatives import finite_difference_step, parameter_derivatives
+from sans_experiment_design.fisher.matrix import fisher_matrix_for_config
+from sans_experiment_design.io.data_io import write_design_report, write_matrix, write_summary_table
+from sans_experiment_design.optimization.allocations import (
+    build_contrast_configurations,
+    compositions,
+    optimise_allocations,
+    simulate_best_data,
+)
+from sans_experiment_design.optimization.scoring import covariance_from_fisher, score_design
+from sans_experiment_design.simulation.model import build_q_grid, evaluate_model, simulate_counts
 
 
-@dataclass(frozen=True)
-class MeasurementConfig:
-    name: str
-    instrument: InstrumentConfig
-    monitor_scale: float = 1.0
-
-
-def finite_difference_step(value: float, step_frac: float, step_abs: float) -> float:
-    """Choose a stable finite-difference step."""
-    return max(abs(value) * step_frac, step_abs)
+def model_with_params(model_name: str, q: np.ndarray, params: Dict[str, float]) -> np.ndarray:
+    """Evaluate one sasmodels parameter set."""
+    return evaluate_model(model_name, q, params)
 
 
 def default_design_configs(args: argparse.Namespace) -> Tuple[MeasurementConfig, ...]:
-    """Build a small default low-q/high-q design space."""
+    """Build default low-q/high-q measurement configurations for LARMOR."""
     q_mid = np.sqrt(args.q_min * args.q_max)
     common = {
+        "instrument_name": getattr(args, "instrument", "LARMOR"),
         "monitor_rate": args.monitor_rate,
         "background": args.background,
         "dq_over_q": args.dq_over_q,
         "transmission": args.transmission,
+        "sample_thickness_cm": getattr(args, "sample_thickness", 0.1),
+        "sample_area_cm2": getattr(args, "sample_area", 0.64),
+        "detector_efficiency": getattr(args, "detector_efficiency", 0.9),
+        "solid_angle_per_pixel": getattr(args, "solid_angle_pixel", (8.0 / 4000.0) ** 2),
+        "calibration_scale": getattr(args, "calibration_scale", 1.0),
     }
     return (
         MeasurementConfig(
@@ -86,6 +95,7 @@ def parse_design_configs(config_text: str | None, args: argparse.Namespace) -> T
             raise ValueError("Each design config must be a JSON object")
 
         instrument = InstrumentConfig(
+            instrument_name=str(item.get("instrument", getattr(args, "instrument", "LARMOR"))),
             q_min=float(item.get("q_min", args.q_min)),
             q_max=float(item.get("q_max", args.q_max)),
             n_points=int(item.get("n_points", args.n_points)),
@@ -94,6 +104,11 @@ def parse_design_configs(config_text: str | None, args: argparse.Namespace) -> T
             dq_over_q=float(item.get("dq_over_q", args.dq_over_q)),
             transmission=float(item.get("transmission", args.transmission)),
             flux_shape=str(item.get("flux_shape", args.flux_shape)),
+            sample_thickness_cm=float(item.get("sample_thickness", getattr(args, "sample_thickness", 0.1))),
+            sample_area_cm2=float(item.get("sample_area", getattr(args, "sample_area", 0.64))),
+            detector_efficiency=float(item.get("detector_efficiency", getattr(args, "detector_efficiency", 0.9))),
+            solid_angle_per_pixel=float(item.get("solid_angle_pixel", getattr(args, "solid_angle_pixel", (8.0 / 4000.0) ** 2))),
+            calibration_scale=float(item.get("calibration_scale", getattr(args, "calibration_scale", 1.0))),
         )
         configs.append(
             MeasurementConfig(
@@ -106,260 +121,18 @@ def parse_design_configs(config_text: str | None, args: argparse.Namespace) -> T
     return tuple(configs)
 
 
-def model_with_params(model_name: str, q: np.ndarray, params: Dict[str, float]) -> np.ndarray:
-    """Evaluate one sasmodels parameter set."""
-    return evaluate_model(model_name, q, params)
-
-
-def parameter_derivatives(
-    model_name: str,
-    q: np.ndarray,
-    params: Dict[str, float],
-    param_names: Sequence[str],
-    step_frac: float,
-    step_abs: float,
-) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-    """Return I(q) and finite-difference derivatives for each parameter."""
-    intensity = model_with_params(model_name, q, params)
-    derivatives: Dict[str, np.ndarray] = {}
-
-    for param_name in param_names:
-        value = float(params[param_name])
-        step = finite_difference_step(value, step_frac, step_abs)
-
-        params_plus = dict(params)
-        params_minus = dict(params)
-        params_plus[param_name] = value + step
-        params_minus[param_name] = max(value - step, 1e-12)
-
-        i_plus = model_with_params(model_name, q, params_plus)
-        i_minus = model_with_params(model_name, q, params_minus)
-        denominator = (value + step) - max(value - step, 1e-12)
-        derivatives[param_name] = (i_plus - i_minus) / denominator
-
-    return intensity, derivatives
-
-
-def fisher_matrix_for_config(
-    model_name: str,
-    params: Dict[str, float],
-    param_names: Sequence[str],
-    config: MeasurementConfig,
-    seconds: float,
-    step_frac: float,
-    step_abs: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
-    """Compute one configuration's Fisher matrix contribution."""
-    q = build_q_grid(config.instrument)
-    intensity, derivatives = parameter_derivatives(model_name, q, params, param_names, step_frac, step_abs)
-    segment = TimeSegment(seconds=seconds, monitor_scale=config.monitor_scale)
-    _, _, incident = simulate_counts(intensity, q, config.instrument, (segment,), seed=0)
-
-    denom = np.maximum(intensity + config.instrument.background, 1e-30)
-    derivative_stack = np.vstack([derivatives[name] for name in param_names])
-    weighted = derivative_stack / np.sqrt(denom)
-    fisher_density = incident[np.newaxis, np.newaxis, :] * weighted[:, np.newaxis, :] * weighted[np.newaxis, :, :]
-    fisher = np.trapezoid(fisher_density, q, axis=2)
-    return fisher, q, intensity, derivatives
-
-
-def compositions(total: int, parts: int) -> Iterable[Tuple[int, ...]]:
-    """Yield all integer compositions of total into parts bins."""
-    if parts == 1:
-        yield (total,)
-        return
-    for first in range(total + 1):
-        for rest in compositions(total - first, parts - 1):
-            yield (first,) + rest
-
-
-def covariance_from_fisher(fisher: np.ndarray, ridge: float) -> np.ndarray:
-    """Return a stable inverse covariance estimate."""
-    regularized = fisher + ridge * np.eye(fisher.shape[0])
-    return np.linalg.pinv(regularized, hermitian=True)
-
-
-def score_design(
-    fisher: np.ndarray,
-    target_indices: Sequence[int],
-    metric: str,
-    ridge: float,
-) -> Tuple[float, np.ndarray]:
-    """Convert a Fisher matrix into an optimization score."""
-    covariance = covariance_from_fisher(fisher, ridge)
-    target_cov = covariance[np.ix_(target_indices, target_indices)]
-    target_fisher = fisher[np.ix_(target_indices, target_indices)]
-
-    if metric == "determinant":
-        sign, logdet = np.linalg.slogdet(target_fisher + ridge * np.eye(len(target_indices)))
-        score = float(logdet) if sign > 0 else float("-inf")
-    elif metric == "a_optimality":
-        score = -float(np.trace(target_cov))
-    elif metric == "e_optimality":
-        eigenvalues = np.linalg.eigvalsh(target_fisher + ridge * np.eye(len(target_indices)))
-        score = float(np.min(eigenvalues))
-    else:
-        raise ValueError(f"Unsupported metric: {metric}")
-
-    return score, covariance
-
-
-def optimise_allocations(
-    model_name: str,
-    params: Dict[str, float],
-    param_names: Sequence[str],
-    target_names: Sequence[str],
-    configs: Sequence[MeasurementConfig],
-    total_time: float,
-    allocation_steps: int,
-    metric: str,
-    step_frac: float,
-    step_abs: float,
-    ridge: float,
-) -> Tuple[dict, List[dict]]:
-    """Search discrete time allocations and return the best design."""
-    if allocation_steps <= 0:
-        raise ValueError("--allocation-steps must be positive")
-
-    target_indices = [param_names.index(name) for name in target_names]
-    unit_seconds = total_time / allocation_steps
-    per_unit_fisher = []
-    per_config_detail = []
-
-    for config in configs:
-        fisher_unit, q, intensity, derivatives = fisher_matrix_for_config(
-            model_name,
-            params,
-            param_names,
-            config,
-            unit_seconds,
-            step_frac,
-            step_abs,
-        )
-        per_unit_fisher.append(fisher_unit)
-        per_config_detail.append({
-            "name": config.name,
-            "q": q,
-            "intensity": intensity,
-            "derivatives": derivatives,
-        })
-
-    rows: List[dict] = []
-    best_result: dict | None = None
-
-    for units in compositions(allocation_steps, len(configs)):
-        fisher = np.zeros((len(param_names), len(param_names)), dtype=float)
-        seconds = []
-
-        for index, unit_count in enumerate(units):
-            fisher += per_unit_fisher[index] * unit_count
-            seconds.append(unit_count * unit_seconds)
-
-        score, covariance = score_design(fisher, target_indices, metric, ridge)
-        uncertainties = np.sqrt(np.maximum(np.diag(covariance), 0.0))
-
-        row = {
-            "units": units,
-            "seconds": tuple(seconds),
-            "score": score,
-            "fisher": fisher,
-            "covariance": covariance,
-            "uncertainties": uncertainties,
-        }
-        rows.append(row)
-
-        if best_result is None or score > best_result["score"]:
-            best_result = row
-
-    if best_result is None:
-        raise RuntimeError("No design candidates were generated")
-
-    best_result["config_details"] = per_config_detail
-    return best_result, rows
-
-
-def simulate_best_data(
-    model_name: str,
-    params: Dict[str, float],
-    configs: Sequence[MeasurementConfig],
-    seconds: Sequence[float],
-    seed: int,
-) -> np.ndarray:
-    """Generate a realistic synthetic dataset for the selected design."""
-    blocks = []
-    for index, (config, dwell_time) in enumerate(zip(configs, seconds)):
-        if dwell_time <= 0:
-            continue
-
-        q = build_q_grid(config.instrument)
-        intensity = evaluate_model(model_name, q, params)
-        i_obs, di_obs, incident = simulate_counts(
-            intensity,
-            q,
-            config.instrument,
-            (TimeSegment(seconds=dwell_time, monitor_scale=config.monitor_scale),),
-            seed=seed + index,
-        )
-        config_column = np.full_like(q, index, dtype=float)
-        blocks.append(np.column_stack([q, i_obs, di_obs, intensity, incident, config_column]))
-
-    if not blocks:
-        return np.zeros((0, 6))
-
-    data = np.vstack(blocks)
-    return data[np.argsort(data[:, 0])]
-
-
-def write_summary_table(
-    output_prefix: str,
-    rows: Sequence[dict],
-    configs: Sequence[MeasurementConfig],
-    param_names: Sequence[str],
-) -> None:
-    """Write all tested allocations and resulting uncertainties."""
-    table_rows = []
-    for row in rows:
-        flat_row = [row["score"]]
-        flat_row.extend(row["seconds"])
-        flat_row.extend(row["uncertainties"])
-        table_rows.append(flat_row)
-
-    header = ["score"]
-    header.extend(f"seconds_{config.name}" for config in configs)
-    header.extend(f"sigma_{name}" for name in param_names)
-    np.savetxt(f"{output_prefix}_allocation_summary.dat", np.asarray(table_rows), header=" ".join(header))
-
-
-def write_matrix(path: str, matrix: np.ndarray, names: Sequence[str]) -> None:
-    """Write a labelled matrix with a human-readable header."""
-    header = " ".join(names)
-    np.savetxt(path, matrix, header=header)
-
-
-def write_design_report(
-    output_prefix: str,
-    args: argparse.Namespace,
-    configs: Sequence[MeasurementConfig],
-    param_names: Sequence[str],
-    target_names: Sequence[str],
-    best_result: dict,
-) -> None:
-    """Persist the selected design as JSON metadata."""
-    payload = {
-        "model": args.model,
-        "params": json.loads(args.params),
-        "param_names": list(param_names),
-        "target_names": list(target_names),
-        "metric": args.metric,
-        "total_time": args.total_time,
-        "allocation_steps": args.allocation_steps,
-        "best_score": best_result["score"],
-        "best_seconds": {
-            config.name: seconds for config, seconds in zip(configs, best_result["seconds"])
-        },
-    }
-    with open(f"{output_prefix}_best_design.json", "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
+def parse_contrast_options(args: argparse.Namespace) -> List[ContrastConfig]:
+    """Parse optional solvent contrast variation states."""
+    contrasts: List[ContrastConfig] = []
+    if getattr(args, "contrast_d2o_fractions", ""):
+        fractions = [float(x.strip()) for x in args.contrast_d2o_fractions.split(",") if x.strip()]
+        for f in fractions:
+            contrasts.append(ContrastConfig.from_d2o_fraction(f))
+    elif getattr(args, "contrast_slds", ""):
+        slds = [float(x.strip()) for x in args.contrast_slds.split(",") if x.strip()]
+        for sld in slds:
+            contrasts.append(ContrastConfig(name=f"sld_{sld:.2f}", sld_solvent=sld))
+    return contrasts
 
 
 def maybe_plot(
@@ -376,6 +149,7 @@ def maybe_plot(
     axes[0].bar([config.name for config in configs], best_result["seconds"])
     axes[0].set_ylabel("Allocated time (s)")
     axes[0].set_title("Optimal time allocation")
+    axes[0].tick_params(axis="x", rotation=30)
 
     axes[1].bar(param_names, best_result["uncertainties"])
     axes[1].set_ylabel("Estimated sigma")
@@ -409,10 +183,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--design-configs",
         default="",
-        help=(
-            "Optional JSON list of measurement configs with keys such as "
-            "name,q_min,q_max,n_points,monitor_rate,background,dq_over_q,transmission,flux_shape,monitor_scale"
-        ),
+        help="Optional JSON list of measurement configs",
+    )
+    parser.add_argument(
+        "--contrast-d2o-fractions",
+        default="",
+        help="Optional comma-separated D2O volume fractions [0.0 to 1.0] to optimize contrast variation (e.g. '0.0,0.5,1.0')",
+    )
+    parser.add_argument(
+        "--contrast-slds",
+        default="",
+        help="Optional comma-separated solvent SLD values (10^-6 A^-2) to optimize contrast variation",
     )
     parser.add_argument("--total-time", type=float, default=1800.0, help="Total beam time to allocate in seconds")
     parser.add_argument(
@@ -422,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Discrete units for the time-allocation search",
     )
     parser.add_argument("--metric", choices=["determinant", "a_optimality", "e_optimality"], default="determinant")
+    parser.add_argument("--instrument", default="LARMOR", help="Instrument name (default: LARMOR)")
     parser.add_argument("--q-min", type=float, default=0.002)
     parser.add_argument("--q-max", type=float, default=0.3)
     parser.add_argument("--n-points", type=int, default=160)
@@ -430,9 +212,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dq-over-q", type=float, default=0.1)
     parser.add_argument("--transmission", type=float, default=1.0)
     parser.add_argument("--flux-shape", choices=["gaussian", "flat"], default="gaussian")
+    parser.add_argument("--sample-thickness", type=float, default=0.1, help="Sample thickness in cm (default 0.1)")
+    parser.add_argument("--sample-area", type=float, default=0.64, help="Sample area in cm^2 (default 0.64)")
+    parser.add_argument("--detector-efficiency", type=float, default=0.9, help="Detector efficiency (default 0.9)")
+    parser.add_argument("--solid-angle-pixel", type=float, default=(8.0 / 4000.0) ** 2, help="Solid angle per pixel")
+    parser.add_argument("--calibration-scale", type=float, default=1.0, help="Calibration scale multiplier")
     parser.add_argument("--diff-frac", type=float, default=1e-3)
     parser.add_argument("--diff-abs", type=float, default=1e-5)
-    parser.add_argument("--ridge", type=float, default=1e-12, help="Small diagonal regularizer for inversion")
+    parser.add_argument("--ridge", type=float, default=1e-12, help="Relative Tikhonov ridge for matrix inversion")
+    parser.add_argument("--no-smearing", action="store_true", help="Disable instrumental resolution smearing")
     parser.add_argument("--seed", type=int, default=17, help="Base seed for synthetic-data generation")
     parser.add_argument("--output-prefix", default="sans_design", help="Output file prefix")
     parser.add_argument("--plot", action="store_true", help="Save a compact design-summary plot")
@@ -456,7 +244,10 @@ def main() -> None:
     if unknown_targets:
         raise KeyError(f"Target parameters must be a subset of --fisher-params: {unknown_targets}")
 
-    configs = parse_design_configs(args.design_configs, args)
+    base_configs = parse_design_configs(args.design_configs, args)
+    contrasts = parse_contrast_options(args)
+    configs = build_contrast_configurations(base_configs, contrasts)
+
     best_result, rows = optimise_allocations(
         args.model,
         params,
@@ -469,19 +260,38 @@ def main() -> None:
         args.diff_frac,
         args.diff_abs,
         args.ridge,
+        use_resolution_smearing=not args.no_smearing,
     )
 
     write_summary_table(args.output_prefix, rows, configs, param_names)
     write_matrix(f"{args.output_prefix}_best_fisher.dat", best_result["fisher"], param_names)
     write_matrix(f"{args.output_prefix}_best_covariance.dat", best_result["covariance"], param_names)
-    write_design_report(args.output_prefix, args, configs, param_names, target_names, best_result)
+
+    report_payload = {
+        "model": args.model,
+        "instrument": getattr(args, "instrument", "LARMOR"),
+        "params": json.loads(args.params),
+        "param_names": list(param_names),
+        "target_names": list(target_names),
+        "metric": args.metric,
+        "total_time": args.total_time,
+        "allocation_steps": args.allocation_steps,
+        "best_score": best_result["score"],
+        "best_seconds": {
+            config.name: seconds for config, seconds in zip(configs, best_result["seconds"])
+        },
+        "best_uncertainties": {
+            name: float(unc) for name, unc in zip(param_names, best_result["uncertainties"])
+        },
+    }
+    write_design_report(args.output_prefix, report_payload)
 
     simulated = simulate_best_data(args.model, params, configs, best_result["seconds"], args.seed)
-    np.savetxt(
-        f"{args.output_prefix}_best_simulated.dat",
-        simulated,
-        header="q_A^-1 I_cm^-1 dI_cm^-1 I_theory_cm^-1 incident_counts config_index",
+    header = (
+        f"# Instrument: {getattr(args, 'instrument', 'LARMOR')}\n"
+        "q_A^-1 I_cm^-1 dI_cm^-1 I_theory_cm^-1 incident_counts config_index"
     )
+    np.savetxt(f"{args.output_prefix}_best_simulated.dat", simulated, header=header)
 
     if args.plot:
         maybe_plot(args.output_prefix, configs, param_names, best_result)

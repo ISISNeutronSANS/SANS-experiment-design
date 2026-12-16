@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Sweep one SANS model parameter and compute Fisher-like sensitivity curves.
+"""Sweep one SANS model parameter and compute Fisher sensitivity curves.
 
-This script computes local Fisher information density versus q for a chosen
-parameter using a finite-difference derivative of I(q, theta).
+This script computes local Fisher information for a chosen parameter using
+finite-difference derivatives and discrete Poisson counting channel summation.
 """
 
 from __future__ import annotations
@@ -13,13 +13,11 @@ from typing import Dict
 
 import numpy as np
 
-from simulate_nonmagnetic_sans_sasview import (
-    InstrumentConfig,
-    build_q_grid,
-    evaluate_model,
-    flux_profile,
-    parse_segments,
-)
+from sans_experiment_design.core.config import InstrumentConfig, TimeSegment
+from sans_experiment_design.fisher.derivatives import finite_difference_step, parameter_derivatives
+from sans_experiment_design.fisher.matrix import fisher_channel_poisson
+from sans_experiment_design.simulation.model import build_q_grid, evaluate_model, flux_profile
+from simulate_nonmagnetic_sans_sasview import parse_segments
 
 
 def expected_incident_counts(q: np.ndarray, config: InstrumentConfig, segments_text: str) -> np.ndarray:
@@ -33,32 +31,18 @@ def expected_incident_counts(q: np.ndarray, config: InstrumentConfig, segments_t
     return incident
 
 
-def finite_difference_step(theta: float, step_frac: float, step_abs: float) -> float:
-    """Choose derivative step size with absolute fallback for small values."""
-    return max(abs(theta) * step_frac, step_abs)
-
-
 def model_with_param(
     model_name: str,
     q: np.ndarray,
     base_params: Dict[str, float],
     param_name: str,
     param_value: float,
+    dq_over_q: float = 0.0,
 ) -> np.ndarray:
     """Evaluate model intensity for one selected parameter value."""
     params = dict(base_params)
     params[param_name] = float(param_value)
-    return evaluate_model(model_name, q, params)
-
-
-def fisher_density_poisson(incident: np.ndarray, intensity: np.ndarray, d_intensity: np.ndarray, background: float) -> np.ndarray:
-    """Poisson-count Fisher density for each q point.
-
-    For expected counts mu = incident * (I + bkg),
-    Fisher density is ((dmu/dtheta)^2)/mu = incident*(dI/dtheta)^2/(I+bkg).
-    """
-    denom = np.maximum(intensity + background, 1e-30)
-    return incident * (d_intensity**2) / denom
+    return evaluate_model(model_name, q, params, dq_over_q=dq_over_q)
 
 
 def sweep_values(vmin: float, vmax: float, n: int, log_space: bool) -> np.ndarray:
@@ -72,7 +56,7 @@ def sweep_values(vmin: float, vmax: float, n: int, log_space: bool) -> np.ndarra
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Sweep one model parameter and compute Fisher-like SANS sensitivity curves."
+        description="Sweep one model parameter and compute Fisher SANS sensitivity curves."
     )
     parser.add_argument("--model", default="sphere", help="sasmodels model name")
     parser.add_argument(
@@ -86,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sweep-n", type=int, default=25)
     parser.add_argument("--sweep-log", action="store_true", help="Use geometric spacing for parameter sweep")
 
+    parser.add_argument("--instrument", default="LARMOR", help="Instrument name (default: LARMOR)")
     parser.add_argument("--q-min", type=float, default=0.002)
     parser.add_argument("--q-max", type=float, default=0.3)
     parser.add_argument("--n-points", type=int, default=160)
@@ -94,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dq-over-q", type=float, default=0.1)
     parser.add_argument("--transmission", type=float, default=1.0)
     parser.add_argument("--flux-shape", choices=["gaussian", "flat"], default="gaussian")
+    parser.add_argument("--sample-thickness", type=float, default=0.1, help="Sample thickness in cm (default 0.1)")
+    parser.add_argument("--sample-area", type=float, default=0.64, help="Sample area in cm^2 (default 0.64)")
+    parser.add_argument("--detector-efficiency", type=float, default=0.9, help="Detector efficiency (default 0.9)")
+    parser.add_argument("--solid-angle-pixel", type=float, default=(8.0 / 4000.0) ** 2, help="Solid angle per pixel")
+    parser.add_argument("--calibration-scale", type=float, default=1.0, help="Calibration scaling factor")
     parser.add_argument("--segments", default="900:1.0", help="Comma-separated time segments: seconds or seconds:monitor_scale")
 
     parser.add_argument("--diff-frac", type=float, default=1e-3, help="Relative finite-difference step")
@@ -114,6 +104,7 @@ def main() -> None:
         )
 
     config = InstrumentConfig(
+        instrument_name=args.instrument,
         q_min=args.q_min,
         q_max=args.q_max,
         n_points=args.n_points,
@@ -122,6 +113,11 @@ def main() -> None:
         dq_over_q=args.dq_over_q,
         transmission=args.transmission,
         flux_shape=args.flux_shape,
+        sample_thickness_cm=args.sample_thickness,
+        sample_area_cm2=args.sample_area,
+        detector_efficiency=args.detector_efficiency,
+        solid_angle_per_pixel=args.solid_angle_pixel,
+        calibration_scale=args.calibration_scale,
     )
 
     q = build_q_grid(config)
@@ -139,25 +135,41 @@ def main() -> None:
     rep_didtheta = None
 
     for i, theta in enumerate(sweep):
-        i_theta = model_with_param(args.model, q, base_params, args.sweep_param, theta)
+        current_params = dict(base_params)
+        current_params[args.sweep_param] = float(theta)
 
-        h = finite_difference_step(theta, args.diff_frac, args.diff_abs)
-        i_plus = model_with_param(args.model, q, base_params, args.sweep_param, theta + h)
-        i_minus = model_with_param(args.model, q, base_params, args.sweep_param, max(theta - h, 1e-12))
-        d_idtheta = (i_plus - i_minus) / ((theta + h) - max(theta - h, 1e-12))
+        i_theta, deriv_dict = parameter_derivatives(
+            args.model,
+            q,
+            current_params,
+            (args.sweep_param,),
+            step_frac=args.diff_frac,
+            step_abs=args.diff_abs,
+            dq_over_q=config.dq_over_q,
+        )
+        d_idtheta = deriv_dict[args.sweep_param]
 
-        fisher_q = fisher_density_poisson(incident, i_theta, d_idtheta, config.background)
-        fisher_total[i] = np.trapezoid(fisher_q, q)
+        fisher_q = fisher_channel_poisson(
+            incident,
+            i_theta,
+            d_idtheta,
+            config.background,
+            calibration_factor=config.calibration_factor,
+        )
+        # Discrete channel summation of Fisher information
+        fisher_total[i] = float(np.sum(fisher_q))
 
-        sigma_i = np.sqrt(np.maximum(i_theta + config.background, 1e-30) / np.maximum(incident, 1e-30))
+        eff_incident = incident * config.calibration_factor
+        sigma_i = np.sqrt(np.maximum(i_theta + config.background, 1e-30) / np.maximum(eff_incident, 1e-30))
         sensitivity_q = np.abs(d_idtheta) / np.maximum(sigma_i, 1e-30)
-        sensitivity_integral[i] = np.trapezoid(sensitivity_q, q)
+        sensitivity_integral[i] = float(np.sum(sensitivity_q))
 
         rows.append([theta, fisher_total[i], sensitivity_integral[i]])
 
         if i == representative_idx:
             rep_density = fisher_q
-            rep_cumulative = np.cumsum(fisher_q) / np.sum(fisher_q)
+            sum_fisher = np.sum(fisher_q)
+            rep_cumulative = np.cumsum(fisher_q) / (sum_fisher if sum_fisher > 0 else 1.0)
             rep_intensity = i_theta
             rep_didtheta = d_idtheta
 
@@ -166,7 +178,9 @@ def main() -> None:
         f"{args.output_prefix}_summary.dat",
         sweep_table,
         header=(
-            f"{args.sweep_param} fisher_total sensitivity_integral"
+            f"# Instrument: {config.instrument_name}\n"
+            f"# Calibration factor: {config.calibration_factor:.6e}\n"
+            f"{args.sweep_param} fisher_total sensitivity_total"
         ),
     )
 
@@ -176,7 +190,9 @@ def main() -> None:
             f"{args.output_prefix}_qcurve.dat",
             curve_table,
             header=(
-                "q_A^-1 fisher_density cumulative_fraction "
+                f"# Instrument: {config.instrument_name}\n"
+                f"# Calibration factor: {config.calibration_factor:.6e}\n"
+                "q_A^-1 fisher_channel cumulative_fraction "
                 "I_theta_cm^-1 dI_dtheta incident_counts"
             ),
         )
@@ -186,20 +202,20 @@ def main() -> None:
 
         fig, ax = plt.subplots(1, 2, figsize=(11.5, 4.4))
 
-        ax[0].plot(sweep, fisher_total, marker="o", ms=3, lw=1.6, label="Integrated Fisher")
-        ax[0].plot(sweep, sensitivity_integral, marker="s", ms=3, lw=1.2, label="Integrated sensitivity")
+        ax[0].plot(sweep, fisher_total, marker="o", ms=3, lw=1.6, label="Total Fisher (sum)")
+        ax[0].plot(sweep, sensitivity_integral, marker="s", ms=3, lw=1.2, label="Total sensitivity")
         ax[0].set_xlabel(args.sweep_param)
-        ax[0].set_ylabel("Integrated metric (a.u.)")
+        ax[0].set_ylabel("Total metric")
         if args.sweep_log:
             ax[0].set_xscale("log")
         ax[0].legend()
 
         if rep_density is not None:
-            ax[1].plot(q, rep_density, lw=1.8, label="Fisher density")
+            ax[1].plot(q, rep_density, lw=1.8, label="Fisher channel info")
             ax[1].set_xscale("log")
             ax[1].set_yscale("log")
             ax[1].set_xlabel("q (A^-1)")
-            ax[1].set_ylabel("Fisher density")
+            ax[1].set_ylabel("Fisher info per channel")
             ax[1].legend()
 
         fig.tight_layout()

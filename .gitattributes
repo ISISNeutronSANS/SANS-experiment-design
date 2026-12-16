@@ -1,0 +1,14 @@
+# Set default behavior to automatically normalize line endings to LF on commit
+* text=auto
+
+# Python source files and documentation must have LF line endings
+*.py text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.dat text eol=lf
+
+# Binary files
+*.png binary
+*.pyc binary
